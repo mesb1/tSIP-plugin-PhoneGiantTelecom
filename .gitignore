@@ -1,0 +1,3 @@
+obj/
+# proprietary vendor software - local reference only
+_vendor/
