@@ -1,0 +1,375 @@
+diff --git a/CommThread.cpp b/CommThread.cpp
+index 4359ba9..ea9760a 100644
+--- a/CommThread.cpp
++++ b/CommThread.cpp
+@@ -59,10 +59,12 @@ enum {
+ enum {
+     PC_CALLER_INFO      = 0xF8D1,   ///< [id][0x16 incoming / 0x10 outgoing][n][name...]
+     PC_CALL_PROCEEDING  = 0xF8D2,   ///< [id] (sent after PC_CALL_ACCEPTED for handset-originated call)
+-    PC_CALL_CONNECTED   = 0xF8D3,   ///< [id]
++    PC_CALL_CONNECTED   = 0xF8D3,   ///< [id] vendor app: sent when incoming call was answered on handset (after F8C4)
++    PC_CALL_CONNECTED_OUT = 0xF8EC, ///< [id] vendor app: sent when call dialed on handset (F8C3 + F8C5) is answered (Skype INPROGRESS)
+     PC_CALL_END         = 0xF8D4,   ///< [id] call ended by PC/remote side
+     PC_CALL_RELEASE     = 0xF8D5,   ///< [id] release call ID (also as ack of DEV_HANGUP)
+-    PC_STATUS           = 0xF8D7,   ///< [status << 4 | 0x02 (Skype API available) | 0x01 (logged in)]
++    PC_STATUS           = 0xF8D7,   ///< [status << 4 | 0x01 (Skype NOT available / logged out)]; bit 0x02 is set by the vendor app ONLY when it exits
++    PC_SKYPE_VERSION    = 0xF8E8,   ///< header only (length 4); vendor app sends it after Skype version reply
+     PC_CALL_ACCEPTED    = 0xF8E1,   ///< [id] call dialed on handset accepted
+     PC_QUERY            = 0xF8E5,
+     PC_TIME             = 0xF8EA    ///< [year-1900][month 1..12][day][hour][min][sec]
+@@ -173,6 +175,7 @@ private:
+     unsigned char callId;
+     int prevCallState;
+     int prevRingState;
++    std::string selectedNumber;     ///< number reported by handset in F8E3 (used by following F8C3 with empty number)
+ 
+     void SetState(CallState s) {
+         if (s != state)
+@@ -278,9 +281,19 @@ int GiantPhone::Receive(std::vector<unsigned char> &msg, bool &complete) {
+ 
+ int GiantPhone::SendStatus(void) {
+     lastStatusTick = GetTickCount();
+-    unsigned char status = ((customConf.userStatus & 0x0F) << 4) | 0x02;
+-    if (customConf.userStatus != 0)
+-        status |= 0x01;     // logged in
++    /* Vendor application (SKYLINK 2-in-1 Phone Utility.exe 2.0.0.11):
++        - periodic F8D7 (timer 2000 ms): bits 7..4 = user status (ONLINE = 1 ...),
++          bit 0x01 = Skype NOT available (set for "Skype API not available", "connecting refused",
++          "pending authorization" and LOGGEDOUT, cleared for ONLINE/AWAY/DND...), bit 0x02 cleared
++        - F8D7 sent from the shutdown routine: bit 0x02 SET
++       so for a working "PC available, online" state the byte is 0x10. */
++    unsigned char status = (customConf.userStatus & 0x0F) << 4;
++    if (customConf.statusBit0)
++        status |= 0x01;
++    if (customConf.statusBit1)
++        status |= 0x02;
++    if (customConf.statusOverride >= 0)
++        status = static_cast<unsigned char>(customConf.statusOverride);
+     return Send(PC_STATUS, status);
+ }
+ 
+@@ -322,6 +335,8 @@ int GiantPhone::EndCall(void) {
+ 
+ int GiantPhone::Init(void) {
+     int status = SendStatus();
++    if (status == 0 && customConf.sendVersion)
++        status = Send(PC_SKYPE_VERSION, NULL, 0);
+     if (status == 0)
+         status = SendTime();
+     return status;
+@@ -356,9 +371,14 @@ int GiantPhone::HandleMessage(const std::vector<unsigned char> &msg) {
+                 status = Send(PC_CALL_RELEASE, id);
+             break;
+         }
+-        if (number.empty()) {
++        if (number.empty() && !selectedNumber.empty()) {
++            // vendor application dials the number received earlier in F8E3 when F8C3 carries no digits
++            number = selectedNumber;
++            LOG("Giant: using number selected on handset [%s]", number.c_str());
++        } else if (number.empty()) {
+             LOG("Giant: redial requested");     // tSIP: "call" key with empty number = redial
+         }
++        selectedNumber.clear();
+         PressDigits(number);
+         PressKey(KEY_CALL_MAKE_ANSWER);
+         SetState(OUTGOING);
+@@ -401,6 +421,20 @@ int GiantPhone::HandleMessage(const std::vector<unsigned char> &msg) {
+         PressDigits(digits);
+         break;
+     }
++    case DEV_LIST: {
++        // [type][n][m][number: n bytes][name: m bytes]; type 0/2 = number selected / entered on handset
++        if (plen < 3)
++            break;
++        unsigned int type = p[0];
++        unsigned int n = p[1];
++        if (n > plen - 3)
++            n = plen - 3;
++        std::string number(p + 3, p + 3 + n);
++        LOG("Giant: handset number info, type %u, number [%s]", type, number.c_str());
++        if (type == 0 || type == 2)
++            selectedNumber = number;
++        break;
++    }
+     case DEV_OPEN_CONFIRM:
+         LOG("Giant: open confirm");
+         break;
+@@ -409,11 +443,11 @@ int GiantPhone::HandleMessage(const std::vector<unsigned char> &msg) {
+         break;
+     case DEV_C5:
+     case DEV_C7:
+-    case DEV_LIST:
+     case DEV_QUERY_REPLY:
+     case DEV_PHONEBOOK:
+     case DEV_E8:
+     case DEV_EB:
++    case 0xF8E9:    // sent by handset right after connecting, ignored by vendor application
+         break;
+     default:
+         LOG("Giant: unknown opcode 0x%04X", opcode);
+@@ -429,23 +463,49 @@ int GiantPhone::HandleTsipState(void) {
+     if (s.ringState && !prevRingState && state == IDLE) {
+         callId = AllocCallId();
+         LOG("Giant: incoming call from [%s], call ID 0x%02X", s.display.c_str(), callId);
+-        status = SendCallerInfo(callId, true, s.display);
++        /* Vendor application sends only F8D1 (0x16) for incoming call, but the tested handset (GE 28300) then shows
++           the number without ringing. customConf.incomingRingMode:
++           0 - F8D1 (0x16) only (vendor application behavior); 1 - F8D1 (0x16) + F8E5 0x22 (handset did not ring);
++           2 - F8D1 (0x10) + F8EC (default; the sequence makes the handset ring, tested); 3 - F8D1 (0x16) + F8EC (untested) */
++        int mode = customConf.incomingRingMode;
++        status = SendCallerInfo(callId, mode != 2, s.display);
++        if (status == 0 && mode == 1)
++            status = Send(PC_QUERY, static_cast<unsigned char>(0x22));
++        if (status == 0 && (mode == 2 || mode == 3))
++            status = Send(PC_CALL_CONNECTED_OUT, callId);
+         SetState(INCOMING);
+     } else if (state == INCOMING && prevRingState && !s.ringState) {
+-        // ringing stopped without answering on handset: caller gave up, call rejected
+-        // or answered in tSIP window - stop ringing handset
+-        status = EndCall();
++        if (s.callState && customConf.answeredInTsipConnected) {
++            // ringing stopped but call is still there: answered in tSIP window
++            LOG("Giant: call 0x%02X answered in tSIP", callId);
++            SetState(CONNECTED);
++            status = Send(PC_CALL_CONNECTED, callId);
++        } else {
++            // ringing stopped without answering on handset: caller gave up or call rejected - stop ringing handset
++            status = EndCall();
++        }
+     } else if (state == OUTGOING) {
+-        if (s.callState) {
++        if (s.callState && GetTickCount() - stateTick >= customConf.outgoingConnectDelay) {
+             // plugin interface v1 does not report remote answer - treat call as connected once it exists
+             SetState(CONNECTED);
+-            status = Send(PC_CALL_CONNECTED, callId);
+-        } else if (GetTickCount() - stateTick > 5000) {
++            if (customConf.outgoingConnectEC)
++                status = Send(PC_CALL_CONNECTED_OUT, callId);
++            else
++                status = Send(PC_CALL_CONNECTED, callId);
++        } else if (!s.callState && GetTickCount() - stateTick > 5000) {
+             LOG("Giant: tSIP did not start call dialed on handset");
+             status = EndCall();
+         }
+     } else if (state == CONNECTED && prevCallState && !s.callState) {
+         status = EndCall();
++    } else if (state == IDLE && s.callState && !prevCallState && !s.ringState && customConf.notifyOutgoing) {
++        // call started in tSIP (not from handset): tell handset about it (best effort, protocol guessed)
++        callId = AllocCallId();
++        LOG("Giant: outgoing call started in tSIP [%s], call ID 0x%02X", s.display.c_str(), callId);
++        status = SendCallerInfo(callId, false, s.display);
++        if (status == 0)
++            status = Send(customConf.outgoingConnectEC ? PC_CALL_CONNECTED_OUT : PC_CALL_CONNECTED, callId);
++        SetState(CONNECTED);
+     }
+ 
+     prevCallState = s.callState;
+diff --git a/CustomConf.cpp b/CustomConf.cpp
+index 0a23d06..03ffb87 100644
+--- a/CustomConf.cpp
++++ b/CustomConf.cpp
+@@ -8,7 +8,16 @@ CustomConf::CustomConf(void):
+     pid(0x0004),
+     userStatus(1),
+     logPackets(true),
+-    statusInterval(5000)
++    statusInterval(2000),
++    statusBit1(false),
++    statusBit0(false),
++    sendVersion(true),
++    notifyOutgoing(true),
++    outgoingConnectEC(true),
++    incomingRingMode(2),
++    answeredInTsipConnected(true),
++    outgoingConnectDelay(0),
++    statusOverride(-1)
+ {
+ }
+ 
+@@ -20,6 +29,15 @@ void CustomConf::toJson(Json::Value &jv) const
+     jv["userStatus"] = userStatus;
+     jv["logPackets"] = logPackets;
+     jv["statusInterval"] = statusInterval;
++    jv["statusBit1"] = statusBit1;
++    jv["statusBit0"] = statusBit0;
++    jv["sendVersion"] = sendVersion;
++    jv["notifyOutgoing"] = notifyOutgoing;
++    jv["outgoingConnectEC"] = outgoingConnectEC;
++    jv["incomingRingMode"] = incomingRingMode;
++    jv["answeredInTsipConnected"] = answeredInTsipConnected;
++    jv["outgoingConnectDelay"] = outgoingConnectDelay;
++    jv["statusOverride"] = statusOverride;
+ }
+ 
+ void CustomConf::fromJson(const Json::Value &jv)
+@@ -36,4 +54,19 @@ void CustomConf::fromJson(const Json::Value &jv)
+     jv.getUInt("statusInterval", statusInterval);
+     if (statusInterval < 1000)
+         statusInterval = 1000;
++    jv.getBool("statusBit1", statusBit1);
++    jv.getBool("statusBit0", statusBit0);
++    jv.getBool("sendVersion", sendVersion);
++    jv.getBool("notifyOutgoing", notifyOutgoing);
++    jv.getBool("outgoingConnectEC", outgoingConnectEC);
++    jv.getInt("incomingRingMode", incomingRingMode);
++    if (incomingRingMode < 0 || incomingRingMode > 3)
++        incomingRingMode = 2;
++    jv.getBool("answeredInTsipConnected", answeredInTsipConnected);
++    jv.getUInt("outgoingConnectDelay", outgoingConnectDelay);
++    if (outgoingConnectDelay > 60000)
++        outgoingConnectDelay = 60000;
++    jv.getInt("statusOverride", statusOverride);
++    if (statusOverride < -1 || statusOverride > 255)
++        statusOverride = -1;
+ }
+diff --git a/CustomConf.h b/CustomConf.h
+index 42b901f..2565987 100644
+--- a/CustomConf.h
++++ b/CustomConf.h
+@@ -16,8 +16,28 @@ struct CustomConf
+     unsigned int userStatus;
+     /** Log every received / sent message (protocol debugging) */
+     bool logPackets;
+-    /** Interval of status (F8D7) refresh [ms] */
++    /** Interval of status (F8D7) refresh [ms]; vendor application uses 2000 */
+     unsigned int statusInterval;
++    /** Set bit 0x02 in F8D7 status byte. Vendor application sets it ONLY in the message
++        sent while it is shutting down, so it has to stay off for the handset to show
++        "PC available". */
++    bool statusBit1;
++    /** Set bit 0x01 in F8D7 status byte = "Skype unavailable / logged out" in the vendor application. Keep off. */
++    bool statusBit0;
++    /** Send F8E8 (vendor application sends it in reply to the Skype version query) once after connecting */
++    bool sendVersion;
++    /** Notify handset (F8D1 + F8D3) about calls started in tSIP, not from the handset */
++    bool notifyOutgoing;
++    /** Use F8EC (vendor application) instead of F8D3 to tell handset that call dialed on it is connected */
++    bool outgoingConnectEC;
++    /** Handset signalling for incoming call: 0 = F8D1 only, 1 = F8D1 + F8E5 0x22, 2 = F8D1 (outgoing kind) + F8EC (default, rings the handset), 3 = F8D1 + F8EC */
++    int incomingRingMode;
++    /** Incoming call answered in tSIP window: tell handset call is connected (F8D3) instead of ended */
++    bool answeredInTsipConnected;
++    /** Delay [ms] between dialing on handset and sending "connected" to handset (tSIP v1 interface cannot report remote answer) */
++    unsigned int outgoingConnectDelay;
++    /** If 0..255: send this raw value as F8D7 payload instead of the computed one (experiments). -1 = off */
++    int statusOverride;
+ 
+     CustomConf(void);
+     void toJson(Json::Value &jv) const;
+diff --git a/README.md b/README.md
+index a4cc62f..e72cd6c 100644
+--- a/README.md
++++ b/README.md
+@@ -1,6 +1,6 @@
+ # tSIP-plugin-PhoneGiantTelecom
+ 
+-**EXPERIMENTAL, untested with real hardware.** tSIP phone plugin for Giant Telecom USB DECT "Skype" phones:
++**EXPERIMENTAL.** Tested with one GE 28300 / SKYLINK 2-in-1 handset (status, dialing from handset, incoming and outgoing calls, call timer, volume); not everything is implemented. tSIP phone plugin for Giant Telecom USB DECT "Skype" phones:
+ 
+ | Device | USB VID:PID |
+ |---|---|
+@@ -59,15 +59,17 @@ The installer's `config.cfg` contains `2-in-1 Phone / 0fd1 / 0004`.
+ |---|---|---|
+ | F8C3 | `id, kind, n, digits[n]` | Number dialed on handset → Skype `CALL <digits>`. `kind` 0x17 = voicemail, `n` = 0 = redial |
+ | F8C4 | `id` | Incoming call answered on handset → `SET CALL x STATUS INPROGRESS` |
+-| F8C5 | `id` | Used during voicemail playback (PC answers with F8EC) |
++| F8C5 | `id` | Sent by handset right after F8C3 (acknowledges the call it dialed) |
+ | F8C6 | `id` / `F0` | Hangup / reject on handset → `SET CALL x STATUS FINISHED` |
+ | F8C7 | | Stored only |
+ | F8C8 | `id, n, digits[n]` | DTMF during call → `SET CALL x DTMF d` |
+-| F8E3 | | Contact list related |
++| F8E3 | `type, n, m, number[n], name[m]` | Number selected / entered on handset (type 0 or 2). Vendor app stores it and dials it when the following F8C3 has `n` = 0 |
+ | F8E4 | `id, ...` | Hold / resume (`STATUS ONHOLD` / `INPROGRESS`) |
+-| F8E5 | | Reply to PC query F8E5 |
++| F8E5 | `sub` | Handset event, e.g. 0x24 sent before dialing; ignored here |
+ | F8E6 | | Phonebook related |
+ | F8E8 | | Stored only |
++| F8E1 | `id` | Sent by handset ~1 s after F8D1 / F8EC; ignored by vendor app |
++| F8E9 | 22 bytes | Sent by handset right after connecting; ignored by vendor app |
+ | F8EB | 1 byte | Notifies UI |
+ | F8ED | | "open confirm" |
+ 
+@@ -77,30 +79,36 @@ The installer's `config.cfg` contains `2-in-1 Phone / 0fd1 / 0004`.
+ |---|---|---|
+ | F8D1 | `id, 0x16 / 0x10, n, name[n]` | Caller / callee name, max 17 characters. 0x16 = incoming call (ring), 0x10 = outgoing |
+ | F8D2 | `id` | Sent after F8E1 for a call dialed on the handset |
+-| F8D3 | `id` | Call connected (Skype INPROGRESS) |
++| F8D3 | `id` | Call connected; vendor app sends it when an incoming call was answered on handset (after F8C4) |
+ | F8D4 | `id` | Call ended by PC / remote side (FINISHED, MISSED, REFUSED, BUSY, CANCELLED, FAILED). Followed by F8D5 |
+ | F8D5 | `id` | Release call ID. Sent alone as the reply to F8C6 |
+ | F8D6 | | User status related |
+-| F8D7 | `status<<4 \| 0x02 (Skype API available) \| 0x01 (logged in)` | PC / Skype status. Status: 0 offline, 1 online, 2 SkypeMe, 3 away, 4 N/A, 5 DND, 6 invisible |
++| F8D7 | `status<<4 \| 0x01 (Skype NOT available / logged out) \| 0x02 (PC application exiting)` | PC / Skype status, sent by the vendor app every 2 s. Status: 0 offline, 1 online, 2 SkypeMe, 3 away, 4 N/A, 5 DND, 6 invisible. Normal "online" value is **0x10**; with bit 0x02 or 0x01 set the handset shows "PC unavailable" |
+ | F8D9 | | Contact (buddy) status / name |
+ | F8E1 | `id` | Call dialed on handset accepted / routed |
+-| F8E5 | `sub, ...` | Queries, e.g. ringer / audio settings (sub 0x22, 0x23, 0x30-0x34, 0x3A) |
++| F8E5 | `sub` | Length 5, one byte: 0x22, 0x23, 0x30-0x34, 0x3A (settings / call related, exact meaning unknown). 0x22 did not make the tested handset ring |
+ | F8E7 | | User status / voicemail list |
+-| F8E8 | none | Sent with Skype version |
++| F8E8 | none | Sent with Skype version; plugin sends it once after connecting |
+ | F8EA | `year-1900, month(1-12), day, hour, min, sec` | Set handset clock |
+-| F8EC | `id` | Reply to F8C5 during voicemail |
++| F8EC | `id` | Outgoing call is connected: vendor app sends it when a call dialed on the handset is answered (Skype INPROGRESS). For a call that was not dialed on the handset it makes the handset ring |
+ 
+ ## Implemented call flows
+ 
+-- **Startup:** F8D7 (status, by default 0x13 = online, API available, logged in) and F8EA (time). F8D7 is repeated
+-  every `statusInterval` ms, and the time every 5 minutes.
+-- **Outgoing call from handset:** F8C3 → digit keys and `KEY_CALL_MAKE_ANSWER` to tSIP; PC replies F8E1, F8D2 and F8D1
+-  (0x10, number). When tSIP has a call: F8D3. If tSIP doesn't start the call within 5 s: F8D4 and F8D5.
+-- **Incoming call:** tSIP `Ring(1)` → F8D1 (new id, 0x16, caller). Handset answer F8C4 → `KEY_CALL_MAKE_ANSWER`
+-  and F8D3. Ringing stopped in tSIP → F8D4 and F8D5.
++- **Startup:** F8D7 (status, by default 0x10 = online), F8E8 and F8EA (time). F8D7 is repeated
++  every `statusInterval` ms (default 2000), and the time every 5 minutes.
++- **Outgoing call from handset:** F8E3 (selected number) + F8C3 (empty number = use the number from F8E3) → digit keys and
++  `KEY_CALL_MAKE_ANSWER` to tSIP; PC replies F8E1, F8D2 and F8D1 (0x10, number), handset sends F8C5. When tSIP has a call:
++  F8EC (`outgoingConnectEC`; F8D3 if disabled, which left the handset on "connecting"). If tSIP doesn't start the call
++  within 5 s: F8D4 and F8D5. tSIP plugin interface v1 cannot report remote answer, so "connected" is sent as soon as the call exists
++  (`outgoingConnectDelay` can postpone it).
++- **Incoming call:** tSIP `Ring(1)` → see `incomingRingMode` below. Handset answer F8C4 → `KEY_CALL_MAKE_ANSWER`
++  and F8D3. Answered in tSIP window → F8D3 (`answeredInTsipConnected`; otherwise the handset shows an ended call with 0 duration).
++  Ringing stopped and no call left → F8D4 and F8D5.
++- **Call started in tSIP:** F8D1 (0x10, number) + F8EC; the handset rings so the user can take the call over
++  (`notifyOutgoing`).
+ - **Hangup on handset:** F8C6 → `KEY_CALL_HANGUP` and F8D5. **Hangup in tSIP:** F8D4 and F8D5.
+ - **DTMF:** F8C8 → digit keys.
+-- Not implemented: voicemail, hold, contact list and phonebook.
++- Not implemented: voicemail, hold, contact list and phonebook (the handset's contact list is fed by Skype in the vendor app).
+ 
+ ## Configuration
+ 
+@@ -112,12 +120,33 @@ The plugin reads `PhoneGiantTelecom.cfg`, which is JSON and sits next to the DLL
+     "pid": 4,
+     "userStatus": 1,
+     "logPackets": true,
+-    "statusInterval": 5000
++    "statusInterval": 2000,
++    "statusBit0": false,
++    "statusBit1": false,
++    "sendVersion": true,
++    "statusOverride": -1,
++    "notifyOutgoing": true,
++    "outgoingConnectEC": true,
++    "outgoingConnectDelay": 0,
++    "incomingRingMode": 2,
++    "answeredInTsipConnected": true
+ }
+ ```
+ 
+ `vid` 4049 is 0x0FD1. With `logPackets` on, every message is logged; please attach that log when reporting problems.
+ 
++| Field | Meaning |
++|---|---|
++| `statusInterval` | F8D7 period [ms]; vendor app uses 2000 |
++| `statusBit0` / `statusBit1` | Set 0x01 / 0x02 in the F8D7 byte (both make the handset show "PC unavailable"; leave off) |
++| `statusOverride` | 0..255: send this raw F8D7 byte instead of the computed one; -1 = off |
++| `sendVersion` | Send F8E8 once after connecting |
++| `notifyOutgoing` | Tell the handset about calls started in tSIP (F8D1 0x10 + F8EC), which makes it ring |
++| `outgoingConnectEC` | Use F8EC (vendor app) instead of F8D3 as "connected" for a call dialed on the handset |
++| `outgoingConnectDelay` | Delay [ms] before that "connected" message |
++| `incomingRingMode` | 0 = F8D1 0x16 only (vendor app behavior; tested handset shows number but does not ring), 1 = + F8E5 0x22 (no ring), **2 = F8D1 0x10 + F8EC (default, rings)**, 3 = F8D1 0x16 + F8EC (untested) |
++| `answeredInTsipConnected` | Incoming call answered in tSIP: send F8D3 instead of ending the call on the handset |
++
+ ## Building
+ 
+ `make` (Linux, mingw-w64 i686 cross-compiler) or `mingw32-make CROSS=` from MSYS2 mingw32. The tSIP source tree is
